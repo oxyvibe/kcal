@@ -108,7 +108,11 @@ section[hidden]{display:none}
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px}
 .f{display:grid;gap:4px;font-size:14px;font-weight:600}
 .f input,.f select,textarea{min-height:46px;border:1px solid var(--line);border-radius:10px;background:var(--bg);padding:0 12px;font-size:16px;width:100%}
-textarea{min-height:110px;padding:10px 12px;font-family:ui-monospace,monospace;font-size:13px}
+textarea{min-height:84px;padding:10px 12px;resize:vertical;line-height:1.4}
+.sug{display:flex;flex-wrap:wrap;gap:8px 12px;align-items:center}
+.sug .btn:disabled{opacity:.6}
+.hint{font-size:14px;line-height:1.4;border-radius:10px;padding:0}
+.hint:not(:empty){background:var(--card);padding:10px 12px}
 .row{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}
 .cf{display:flex;align-items:center;gap:8px;border-bottom:1px solid var(--line);padding:6px 0}
 .cf span{flex:1}
@@ -213,6 +217,13 @@ dialog h2{font-size:21px;line-height:1.2}
       <div class="row"><button class="btn ghost" id="newfood2">Create custom food</button></div>
     </div>
     <div class="card">
+      <h2>Smart suggestions (optional)</h2>
+      <p>Without a key, "Suggest values" averages similar products from Open Food Facts. With a Claude API key, Claude reads the name and description too, so it can work out values from a list of ingredients. Each suggestion costs a few cents, billed to your Anthropic account. The key stays on this phone and is not included in backups.</p>
+      <label class="f">Claude API key<input id="ai-key" type="password" autocomplete="off" spellcheck="false" placeholder="sk-ant-…"></label>
+      <div class="row"><button class="btn" id="ai-save">Save key</button><button class="btn ghost" id="ai-del">Remove key</button></div>
+      <div class="calcout" id="ai-st"></div>
+    </div>
+    <div class="card">
       <h2>Backup</h2>
       <p>Your log is stored only on this phone. Save a backup from time to time.</p>
       <div class="row"><button class="btn ghost" id="exp">Download backup</button><button class="btn ghost" id="copy">Copy backup text</button><label class="btn ghost" style="display:grid;place-items:center">Restore from file<input id="imp" type="file" accept=".json,application/json" hidden></label></div>
@@ -244,6 +255,9 @@ dialog h2{font-size:21px;line-height:1.2}
     <p class="per" style="margin:0">Enter values per 100 g (or 100 ml), as printed on the package.</p>
     <label class="f">Name<input id="cf-name" required placeholder="e.g. Mum's Kartoffelsalat"></label>
     <label class="f">Brand or note<input id="cf-brand" placeholder="optional"></label>
+    <label class="f">Description or ingredients<textarea id="cf-desc" placeholder="optional, e.g. homemade with 1 kg potatoes, 3 eggs, 150 g mayo, pickles"></textarea></label>
+    <div class="sug"><button type="button" class="btn ghost" id="cf-sug">Suggest values</button><span class="per" id="cf-src"></span></div>
+    <div class="hint" id="cf-hint" role="status"></div>
     <div class="grid">
       <label class="f">Calories (kcal)<input id="cf-kcal" type="number" inputmode="decimal" step="any" min="0" required></label>
       <label class="f">Protein (g)<input id="cf-p" type="number" inputmode="decimal" step="any" min="0"></label>
@@ -488,17 +502,113 @@ function openCustom(id) {
   $('#cf-title').textContent = f ? 'Edit custom food' : 'Create custom food';
   $('#cf-name').value = f ? f.name : ($('#q').value.trim() && !/^\d+$/.test($('#q').value.trim()) ? $('#q').value.trim() : '');
   $('#cf-brand').value = f ? f.brand : '';
+  $('#cf-desc').value = f && f.desc ? f.desc : '';
   CF.forEach(k => $('#cf-' + k).value = f ? f.per[k] : '');
   $('#cf-serv').value = f && f.serving ? f.serving : '';
+  $('#cf-hint').textContent = '';
+  $('#cf-src').textContent = getKey() ? 'Uses Claude' : 'Uses similar products';
   $('#cfd').showModal();
 }
+
+/* ---------- nutrition suggestions ---------- */
+const KEY_AI = 'teller.key';
+const getKey = () => { try { return localStorage.getItem(KEY_AI) || ''; } catch (e) { return ''; } };
+const SUGGEST_SCHEMA = {
+  type: 'object',
+  properties: {
+    kcal: { type: 'number', description: 'kcal per 100 g' },
+    protein: { type: 'number', description: 'g per 100 g' },
+    carbs: { type: 'number', description: 'g per 100 g' },
+    fat: { type: 'number', description: 'g per 100 g' },
+    sugar: { type: 'number', description: 'g per 100 g' },
+    fiber: { type: 'number', description: 'g per 100 g' },
+    salt: { type: 'number', description: 'g per 100 g' },
+    portion_g: { type: 'number', description: 'a typical single portion in grams' },
+    confidence: { type: 'string', enum: ['low', 'medium', 'high'] },
+    note: { type: 'string', description: 'one short sentence on the main assumptions' }
+  },
+  required: ['kcal', 'protein', 'carbs', 'fat', 'sugar', 'fiber', 'salt', 'portion_g', 'confidence', 'note'],
+  additionalProperties: false
+};
+const SUGGEST_SYSTEM = `You estimate nutrition values for foods eaten in Germany, for a personal calorie tracker.
+Given a food's name and an optional description, estimate the values per 100 g (or 100 ml) of the food as eaten, plus a typical single portion in grams.
+If the description lists ingredients with amounts, calculate from those ingredients, accounting for the total weight of the finished dish. Otherwise assume a typical German recipe or supermarket product.
+Always give your best estimate, even when details are missing, and set confidence to match. Write the note in English, in one short sentence.`;
+
+let SDK = null;
+async function claudeEstimate(name, desc) {
+  if (!SDK) SDK = (await import('https://esm.sh/@anthropic-ai/sdk@1.17.0')).default;
+  const Anthropic = SDK;
+  const client = new Anthropic({ apiKey: getKey(), dangerouslyAllowBrowser: true, timeout: 90000 });
+  let res;
+  try {
+    res = await client.beta.messages.create({
+      model: 'claude-opus-5-5',
+      max_tokens: 16000,
+      betas: ['server-side-fallback-2026-07-01'],
+      fallbacks: 'default',
+      output_config: { effort: 'medium', format: { type: 'json_schema', schema: SUGGEST_SCHEMA } },
+      system: SUGGEST_SYSTEM,
+      messages: [{ role: 'user', content: `Food name: ${name}\nDescription: ${desc || '(none given)'}` }]
+    });
+  } catch (e) {
+    if (e instanceof Anthropic.AuthenticationError) throw new Error('Your Claude API key was not accepted. Check it in Settings.');
+    if (e instanceof Anthropic.PermissionDeniedError) throw new Error('This Claude API key is not allowed to use this model.');
+    if (e instanceof Anthropic.RateLimitError) throw new Error('Too many requests right now. Try again in a minute.');
+    if (e instanceof Anthropic.APIConnectionError) throw new Error('Could not reach Claude. Check your internet connection.');
+    if (e instanceof Anthropic.BadRequestError && /credit/i.test(e.message)) throw new Error('Your Anthropic account has no credits left. Add some under Billing in the Claude Console.');
+    if (e instanceof Anthropic.APIError) throw new Error('Claude could not answer: ' + e.message);
+    throw e;
+  }
+  if (res.stop_reason === 'refusal') throw new Error('Claude could not estimate this food. Try describing it differently.');
+  const block = res.content.find(b => b.type === 'text');
+  if (res.stop_reason === 'max_tokens' || !block) throw new Error('Claude did not finish its answer. Please try again.');
+  const v = JSON.parse(block.text);
+  return { per: { kcal: v.kcal, p: v.protein, c: v.carbs, f: v.fat, sug: v.sugar, fib: v.fiber, salt: v.salt }, portion: v.portion_g, confidence: v.confidence, note: v.note };
+}
+
+async function offEstimate(name) {
+  const r = await fetch(`https://search.openfoodfacts.org/search?q=${encodeURIComponent(name)}&langs=de&page_size=20&fields=${FIELDS}`);
+  if (!r.ok) throw new Error('Could not reach Open Food Facts. Check your internet connection.');
+  const items = ((await r.json()).hits || []).map(fromOFF).filter(Boolean);
+  if (items.length < 2) return null;
+  const median = a => { a = a.slice().sort((x, y) => x - y); const m = a.length >> 1; return a.length % 2 ? a[m] : (a[m - 1] + a[m]) / 2; };
+  const servings = items.map(f => f.serving).filter(x => x > 0);
+  return { per: Object.fromEntries(CF.map(k => [k, median(items.map(f => f.per[k]))])), portion: servings.length ? median(servings) : null, n: items.length };
+}
+
+$('#cf-sug').addEventListener('click', async () => {
+  const name = $('#cf-name').value.trim(), desc = $('#cf-desc').value.trim(), btn = $('#cf-sug'), hint = $('#cf-hint');
+  if (!name) { hint.textContent = 'Type a name first.'; $('#cf-name').focus(); return; }
+  btn.disabled = true;
+  try {
+    let est, msg;
+    if (getKey()) {
+      hint.textContent = 'Asking Claude… this can take a few seconds.';
+      est = await claudeEstimate(name, desc);
+      msg = `Estimated by Claude (${est.confidence} confidence). ${est.note} Check the numbers and adjust if needed.`;
+    } else {
+      hint.textContent = 'Looking up similar products…';
+      est = await offEstimate(name);
+      if (!est) { hint.textContent = 'No similar products found. Enter the values from the package, or add a Claude key in Settings for smarter suggestions.'; return; }
+      msg = `Typical values from ${est.n} similar products in Open Food Facts. ${desc ? 'The description is only used with a Claude key (see Settings). ' : ''}Check the numbers and adjust if needed.`;
+    }
+    CF.forEach(k => { const v = est.per[k]; $('#cf-' + k).value = Number.isFinite(v) ? Math.round(v * (k === 'kcal' ? 1 : k === 'salt' ? 100 : 10)) / (k === 'kcal' ? 1 : k === 'salt' ? 100 : 10) : ''; });
+    if (est.portion > 0 && !$('#cf-serv').value) $('#cf-serv').value = Math.round(est.portion);
+    hint.textContent = msg;
+  } catch (e) {
+    hint.textContent = e.message || 'Something went wrong. Please try again.';
+  } finally {
+    btn.disabled = false;
+  }
+});
 $('#newfood').addEventListener('click', () => openCustom());
 $('#newfood2').addEventListener('click', () => openCustom());
 $('#cf-x').addEventListener('click', () => $('#cfd').close());
 $('#cff').addEventListener('submit', e => {
   e.preventDefault();
   const id = cfEdit || 'c:' + Date.now().toString(36);
-  const f = { id, src: 'custom', name: $('#cf-name').value.trim(), brand: $('#cf-brand').value.trim(), qty: '', img: '', serving: num($('#cf-serv').value) || null, per: Object.fromEntries(CF.map(k => [k, num($('#cf-' + k).value) || 0])) };
+  const f = { id, src: 'custom', name: $('#cf-name').value.trim(), brand: $('#cf-brand').value.trim(), desc: $('#cf-desc').value.trim(), qty: '', img: '', serving: num($('#cf-serv').value) || null, per: Object.fromEntries(CF.map(k => [k, num($('#cf-' + k).value) || 0])) };
   if (!f.name) return;
   S.foods[id] = f; save(); $('#cfd').close();
   toast(cfEdit ? 'Food updated' : 'Food created');
@@ -532,6 +642,9 @@ $('#hist').addEventListener('click', e => { const b = e.target.closest('[data-k]
 const GK = ['kcal', 'p', 'c', 'f'];
 function renderSettings() {
   GK.forEach(k => $('#g-' + k).value = S.goals[k]);
+  const key = getKey();
+  $('#ai-st').textContent = key ? `Key saved (ends in …${key.slice(-4)}). Suggestions use Claude.` : 'No key saved. Suggestions use Open Food Facts.';
+  $('#ai-del').hidden = !key;
   const cs = Object.values(S.foods).filter(f => f.src === 'custom');
   $('#cflist').innerHTML = cs.length ? cs.map(f => `<div class="cf"><span><b>${esc(f.name)}</b><br><small>${fmt(f.per.kcal)} kcal/100 g${f.brand ? ' · ' + esc(f.brand) : ''}</small></span><button class="pill" data-e="${esc(f.id)}">Edit</button><button class="pill" data-d="${esc(f.id)}">Delete</button></div>`).join('') : '<p class="empty">None yet. Add home-cooked meals or foods you can\'t find.</p>';
 }
@@ -544,6 +657,16 @@ $('#cflist').addEventListener('click', e => {
     delete S.foods[id]; S.recent = S.recent.filter(x => x !== id); save(); renderSettings();
     toast(`Deleted ${f.name}`, () => { S.foods[id] = f; save(); renderSettings(); });
   }
+});
+$('#ai-save').addEventListener('click', () => {
+  const k = $('#ai-key').value.trim();
+  if (!/^sk-ant-/.test(k)) { $('#ai-st').textContent = 'That does not look like a Claude API key. It starts with sk-ant-.'; return; }
+  try { localStorage.setItem(KEY_AI, k); } catch (e) { toast('Could not save on this device'); return; }
+  $('#ai-key').value = ''; renderSettings(); toast('Claude key saved');
+});
+$('#ai-del').addEventListener('click', () => {
+  try { localStorage.removeItem(KEY_AI); } catch (e) {}
+  renderSettings(); toast('Claude key removed');
 });
 $('#calc').addEventListener('click', () => {
   const age = num($('#c-age').value), h = num($('#c-h').value), w = num($('#c-w').value);

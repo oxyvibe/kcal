@@ -22,6 +22,16 @@ log what you eat, and track calories, protein, carbs, fat, sugar, fiber and salt
 2. Tap the **Share** button, then **Add to Home Screen**, then **Add**.
 3. Always open Teller from the Home Screen icon. It runs full screen, like a normal app.
 
+## Smart suggestions for custom foods (optional)
+When you create a custom food, tap **Suggest values**:
+- Without a key, it averages similar products from Open Food Facts (free).
+- With a Claude API key, Claude also reads your description, e.g. a list of ingredients
+  with amounts, and calculates the values. It costs a few cents per suggestion, billed to your Anthropic account.
+
+To get a key: sign in at platform.claude.com, add some credit under **Billing**,
+then create a key under **API keys**. Setting a monthly spend limit is a good idea.
+In Teller, paste the key under **Settings → Smart suggestions**. The key is stored only on your phone.
+
 ## Good to know
 - Your log is saved only on your phone. Use **Settings → Backup** now and then.
 - Values come from a community database. If a number looks wrong, check the package
